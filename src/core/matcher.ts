@@ -149,6 +149,9 @@ export interface RouteConflict {
 const MATCH_CACHE_CAPACITY = 1000;
 const MAX_CACHED_PATHNAME_LENGTH = 2048;
 const NO_MATCHES: readonly RouteMatch[] = Object.freeze([]);
+const EMPTY_PARAMS: Readonly<Record<string, string>> = Object.freeze(
+  Object.create(null) as Record<string, string>,
+);
 
 interface FlatRoute {
   readonly id: string;
@@ -264,11 +267,6 @@ interface TrieNode {
 interface Capture {
   readonly value: string;
   readonly previous: Capture | undefined;
-}
-
-interface Segment {
-  readonly key: string;
-  readonly value: string;
 }
 
 type Task =
@@ -419,78 +417,79 @@ function insertEndpoint(root: TrieNode, endpoint: Endpoint, caseSensitive: boole
 }
 
 /**
- * Walks the trie for the given segments. Iterative: a stack of pending tasks, pushed so that the
- * highest-priority alternative is popped first. A candidate the `accept` callback refuses (a failed
- * matchFilters rule) is skipped and the walk goes on with the next one.
+ * Walks the trie for the given segments. Iterative: descends directly into the highest-priority
+ * child and pushes lower-priority alternatives onto a lazy stack only when branching. A candidate
+ * the `accept` callback refuses (a failed matchFilters rule) is skipped and the walk backtracks.
  *
  * A splat needs at least one segment: at the end of the path only terminals match.
  */
-/**
- * Pushes the candidates of one trie node so that the first declared is popped first. Candidates
- * with the same structure share a node; each one is a separate chance for a filter to pass.
- */
-function pushInOrder(stack: Task[], entries: readonly Entry[], make: (entry: Entry) => Task): void {
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (entry !== undefined) stack.push(make(entry));
-  }
-}
-
 function searchTrie(
   root: TrieNode,
-  segments: readonly Segment[],
+  keys: readonly string[],
+  values: readonly string[],
   accept: (candidate: EmitTask) => boolean,
 ): EmitTask | undefined {
-  const stack: Task[] = [{ kind: "visit", node: root, index: 0, captures: undefined }];
-  while (stack.length > 0) {
-    const task = stack.pop();
-    if (task === undefined) break;
-    if (task.kind === "emit") {
-      if (accept(task)) return task;
-      continue;
+  const segLen = keys.length;
+  let node: TrieNode = root;
+  let index = 0;
+  let captures: Capture | undefined;
+  let stack: Task[] | undefined;
+  const push = (task: Task): void => {
+    if (stack === undefined) stack = [task];
+    else stack.push(task);
+  };
+
+  for (;;) {
+    if (index === segLen) {
+      const terminals = node.terminals;
+      for (let i = 0; i < terminals.length; i += 1) {
+        const candidate: EmitTask = {
+          kind: "emit",
+          entry: terminals[i] as Entry,
+          captures,
+          restFrom: -1,
+        };
+        if (accept(candidate)) return candidate;
+      }
+    } else {
+      const child = node.statics.get(keys[index] as string);
+      const param = node.param;
+      const optional = node.optional;
+      const splats = node.splats;
+      const nextIndex = index + 1;
+      for (let i = splats.length - 1; i >= 0; i -= 1) {
+        push({ kind: "emit", entry: splats[i] as Entry, captures, restFrom: index });
+      }
+      const cap =
+        param !== undefined || optional !== undefined
+          ? { value: values[index] as string, previous: captures }
+          : undefined;
+      const first = child ?? param ?? optional;
+      if (first !== undefined) {
+        const pushVisit = (target: TrieNode | undefined): void => {
+          if (target !== undefined && target !== first)
+            push({ kind: "visit", node: target, index: nextIndex, captures: cap });
+        };
+        pushVisit(optional);
+        pushVisit(param);
+        node = first;
+        index = nextIndex;
+        if (first !== child) captures = cap;
+        continue;
+      }
     }
 
-    const { node, index, captures } = task;
-    if (index === segments.length) {
-      pushInOrder(stack, node.terminals, (entry) => ({
-        kind: "emit",
-        entry,
-        captures,
-        restFrom: -1,
-      }));
-      continue;
+    if (stack === undefined || stack.length === 0) return undefined;
+    let nextTask = stack.pop();
+    while (nextTask !== undefined && nextTask.kind === "emit") {
+      if (accept(nextTask)) return nextTask;
+      nextTask = stack.pop();
     }
-
-    const segment = segments[index];
-    if (segment === undefined) continue;
-    pushInOrder(stack, node.splats, (entry) => ({
-      kind: "emit",
-      entry,
-      captures,
-      restFrom: index,
-    }));
-    if (node.optional !== undefined) {
-      stack.push({
-        kind: "visit",
-        node: node.optional,
-        index: index + 1,
-        captures: { value: segment.value, previous: captures },
-      });
-    }
-    if (node.param !== undefined) {
-      stack.push({
-        kind: "visit",
-        node: node.param,
-        index: index + 1,
-        captures: { value: segment.value, previous: captures },
-      });
-    }
-    const child = node.statics.get(segment.key);
-    if (child !== undefined) {
-      stack.push({ kind: "visit", node: child, index: index + 1, captures });
-    }
+    if (nextTask === undefined) return undefined;
+    node = nextTask.node;
+    index = nextTask.index;
+    captures = nextTask.captures;
   }
-  return undefined;
 }
 
 function captureValues(captures: Capture | undefined): string[] {
@@ -502,15 +501,10 @@ function captureValues(captures: Capture | undefined): string[] {
 }
 
 /** The decoded value of every slot of a candidate, aligned with its slots. */
-function slotValuesOf(found: EmitTask, segments: readonly Segment[]): string[] {
+function slotValuesOf(found: EmitTask, segValues: readonly string[]): string[] {
   const values = captureValues(found.captures);
-  const rest =
-    found.restFrom < 0
-      ? ""
-      : segments
-          .slice(found.restFrom)
-          .map((segment) => segment.value)
-          .join("/");
+  if (found.restFrom < 0 && values.length === found.entry.slots.length) return values;
+  const rest = found.restFrom < 0 ? "" : segValues.slice(found.restFrom).join("/");
   const slotValues: string[] = [];
   let next = 0;
   for (const slot of found.entry.slots) {
@@ -527,29 +521,33 @@ function slotValuesOf(found: EmitTask, segments: readonly Segment[]): string[] {
 function buildChain(
   flat: readonly FlatRoute[],
   found: EmitTask,
-  segments: readonly Segment[],
+  segValues: readonly string[],
 ): readonly RouteMatch[] {
   const route = flat[found.entry.leaf];
   if (route === undefined) return NO_MATCHES;
-  const slotValues = slotValuesOf(found, segments);
+  const slots = found.entry.slots;
+  const slotValues = slots.length > 0 ? slotValuesOf(found, segValues) : undefined;
 
   const matches: RouteMatch[] = [];
   for (let depth = 0; depth < route.chain.length; depth += 1) {
     const chainIndex = route.chain[depth];
     const declared = chainIndex === undefined ? undefined : flat[chainIndex];
     if (declared === undefined) continue;
-    const params: Record<string, string> = Object.create(null);
-    for (let slotIndex = 0; slotIndex < found.entry.slots.length; slotIndex += 1) {
-      const slot = found.entry.slots[slotIndex];
-      if (slot !== undefined && slot.owner <= depth) {
-        params[slot.name] = slotValues[slotIndex] ?? "";
+    let record: Record<string, string> | undefined;
+    if (slotValues !== undefined) {
+      for (let slotIndex = 0; slotIndex < slots.length; slotIndex += 1) {
+        const slot = slots[slotIndex];
+        if (slot !== undefined && slot.owner <= depth) {
+          record ??= Object.create(null) as Record<string, string>;
+          record[slot.name] = slotValues[slotIndex] ?? "";
+        }
       }
     }
     matches.push(
       Object.freeze({
         id: declared.id,
         pattern: declared.path,
-        params: Object.freeze(params),
+        params: record === undefined ? EMPTY_PARAMS : Object.freeze(record),
         depth,
       }),
     );
@@ -596,11 +594,11 @@ export function createMatcher(
   const checks = indexChecks(endpoints, flat, filterRules);
 
   /** True when every rule of the candidate's declaring routes accepts its value. */
-  const accept = (candidate: EmitTask, segments: readonly Segment[]): boolean => {
+  const accept = (candidate: EmitTask, segValues: readonly string[]): boolean => {
     if (filterRules.size === 0) return true;
     const route = flat[candidate.entry.leaf];
     if (route === undefined) return false;
-    const values = slotValuesOf(candidate, segments);
+    const values = slotValuesOf(candidate, segValues);
     for (let index = 0; index < candidate.entry.slots.length; index += 1) {
       const slot = candidate.entry.slots[index];
       if (slot === undefined) continue;
@@ -639,24 +637,25 @@ export function createMatcher(
     if (appPath === undefined) return NO_MATCHES;
     const raw = splitPathname(appPath);
     if (raw === undefined) return NO_MATCHES;
-    const segments: Segment[] = [];
-    for (const piece of raw) {
+    const len = raw.length;
+    const keys = new Array<string>(len);
+    const values = new Array<string>(len);
+    for (let i = 0; i < len; i += 1) {
+      const piece = raw[i] as string;
       const decoded = percentDecodeStrict(piece);
       if (decoded === undefined) return NO_MATCHES;
       const canonical = encodeSegment(decoded);
-      segments.push({
-        key: caseSensitive ? canonical : asciiLowercase(canonical),
-        value: decoded,
-      });
+      keys[i] = caseSensitive ? canonical : asciiLowercase(canonical);
+      values[i] = decoded;
     }
     const found = searchTrie(
       root,
-      segments,
-      (candidate) =>
-        (visibility === "all" || !candidate.entry.hidden) && accept(candidate, segments),
+      keys,
+      values,
+      (candidate) => (visibility === "all" || !candidate.entry.hidden) && accept(candidate, values),
     );
     if (found === undefined) return NO_MATCHES;
-    return buildChain(flat, found, segments);
+    return buildChain(flat, found, values);
   }
 
   return {

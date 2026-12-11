@@ -55,7 +55,9 @@ export function canonicalKey(value: unknown): string {
       out.push(`s${JSON.stringify(current)};`);
     } else if (typeof current === "object") {
       if (active.has(current)) {
-        throw new TypeError("cannot build a cache key from a cyclic value");
+        throw new TypeError(
+          __DEV__ ? "cannot build a cache key from a cyclic value" : "SHADOW_CACHE_KEY_CYCLE",
+        );
       }
       if (Array.isArray(current)) {
         active.add(current);
@@ -68,7 +70,11 @@ export function canonicalKey(value: unknown): string {
         out.push("[");
       } else {
         if (!isPlainObject(current)) {
-          throw new TypeError("cannot build a cache key from a non-plain object");
+          throw new TypeError(
+            __DEV__
+              ? "cannot build a cache key from a non-plain object"
+              : "SHADOW_CACHE_KEY_OBJECT",
+          );
         }
         const record = current as Record<string, unknown>;
         const keys = Object.keys(record).sort();
@@ -85,7 +91,9 @@ export function canonicalKey(value: unknown): string {
         out.push("{");
       }
     } else {
-      throw new TypeError(`cannot build a cache key from a ${typeof current} value`);
+      throw new TypeError(
+        __DEV__ ? `cannot build a cache key from a ${typeof current} value` : "SHADOW_CACHE_KEY",
+      );
     }
   }
   return out.join("");

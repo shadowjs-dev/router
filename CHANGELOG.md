@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+### Changed
+
+- Faster route matching and navigation: deterministic lazy-stack trie search, single-pass `splitPathname`, ASCII/percent-decode fast paths, bounded frozen-route matcher caching (4 variants), and verified-matcher conflict skip on repeat SSR routers.
+
 ## 1.2.0
 
 ### Changed

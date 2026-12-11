@@ -65,7 +65,7 @@ export const MAX_JSON_DEPTH = 16;
  * FORBIDDEN_KEYS.has("__proto__"); // true
  * @since 1.0.0
  */
-export const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
+export const FORBIDDEN_KEYS: ReadonlySet<string> = /* @__PURE__ */ new Set([
   "__proto__",
   "constructor",
   "prototype",

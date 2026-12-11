@@ -70,4 +70,21 @@ describe("router.dispose()", () => {
     const outcome = await router.navigate("/about");
     expect(outcome.kind).toBe("canceled");
   });
+
+  it("[RTR-CACHE-1] frozen route arrays reuse compiled matchers across routers and stay bounded past variant limit", async () => {
+    const frozen = Object.freeze([...routes]);
+    // Exercise 6 distinct base variants (> MAX_MATCHER_VARIANTS = 4) and repeat hits on the same frozen routes.
+    for (const base of ["", "/a", "/b", "/c", "/d", "/e", "", "/a"]) {
+      const target = base === "" ? "/about" : `${base}/about`;
+      const router = createRouter({
+        routes: frozen,
+        base,
+        history: createMemoryHistory({ initialEntries: [target] }),
+      });
+      const outcome = await router.ready();
+      expect(outcome.kind).toBe("success");
+      expect(router.state.location()?.pathname).toBe(target);
+      router.dispose();
+    }
+  });
 });

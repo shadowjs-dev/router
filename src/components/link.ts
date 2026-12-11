@@ -74,10 +74,9 @@ function describeLink(
   options: NavigateToOptions,
 ): LinkTarget {
   if (text === undefined) return { kind: "none" };
-  if (isExternalTarget(text.trim())) {
-    return isSafeNavigationTarget(text.trim())
-      ? { kind: "external", href: text.trim() }
-      : { kind: "none" };
+  const trimmed = text.trim();
+  if (isExternalTarget(trimmed)) {
+    return isSafeNavigationTarget(trimmed) ? { kind: "external", href: trimmed } : { kind: "none" };
   }
   const normalized = normalizeNavigationText(text);
   if (normalized === undefined || !isSafeNavigationTarget(normalized)) return { kind: "none" };
@@ -99,24 +98,20 @@ function optionsOf(props: {
     replace: props.replace === true,
     state: props.state,
     viewTransition: props.viewTransition,
-    ...(props.params === undefined ? {} : { params: props.params }),
-    ...(props.search === undefined ? {} : { search: props.search }),
-    ...(props.hash === undefined ? {} : { hash: props.hash }),
-    ...(props.relative === undefined ? {} : { relative: props.relative }),
-  };
+    params: props.params,
+    search: props.search,
+    hash: props.hash,
+    relative: props.relative,
+  } as NavigateToOptions;
 }
 
 /** Calls a caller's event handler, in its plain or [handler, data] form. */
 function callHandler(handler: unknown, event: Event): void {
-  if (typeof handler === "function") {
-    handler(event);
-  } else if (Array.isArray(handler) && typeof handler[0] === "function") {
+  if (typeof handler === "function") handler(event);
+  else if (Array.isArray(handler) && typeof handler[0] === "function")
     handler[0](handler[1], event);
-  } else if (typeof handler === "object" && handler !== null) {
-    // A listener object: `handleEvent` is its method (its `once`, `passive` and `capture` options are the element's).
-    const listener = handler as { handleEvent?: unknown };
-    if (typeof listener.handleEvent === "function") listener.handleEvent(event);
-  }
+  else if (typeof (handler as { handleEvent?: unknown } | null)?.handleEvent === "function")
+    (handler as EventListenerObject).handleEvent(event);
 }
 
 /** True for a click the browser should handle itself: modified, not primary, or aimed elsewhere. */
@@ -126,37 +121,25 @@ function leavesToBrowser(
   download: unknown,
   rel: unknown,
 ): boolean {
-  if (event.defaultPrevented || event.button !== 0) return true;
-  if (event.metaKey || event.altKey || event.ctrlKey || event.shiftKey) return true;
-  if (typeof target === "string" && target !== "" && target !== "_self") return true;
-  if (download !== undefined && download !== false) return true;
-  return typeof rel === "string" && rel.split(/\s+/).includes("external");
+  return (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    (typeof target === "string" && target !== "" && target !== "_self") ||
+    (download !== undefined && download !== false) ||
+    (typeof rel === "string" && rel.split(/\s+/).includes("external"))
+  );
 }
 
 /** Props `<A>` reads itself. Everything else is an attribute of the anchor. */
-const OWN_PROPS: ReadonlySet<string> = new Set([
-  "to",
-  "href",
-  "params",
-  "search",
-  "hash",
-  "replace",
-  "state",
-  "preload",
-  "viewTransition",
-  "activeClass",
-  "end",
-  "relative",
-  "children",
-  "onClick",
-  "onMouseEnter",
-  "onMouseLeave",
-  "onFocus",
-  "onTouchStart",
-  "ref",
-  "class",
-  "aria-current",
-]);
+const OWN_PROPS: ReadonlySet<string> = /* @__PURE__ */ new Set(
+  "to href params search hash replace state preload viewTransition activeClass end relative children onClick onMouseEnter onMouseLeave onFocus onTouchStart ref class aria-current".split(
+    " ",
+  ),
+);
 
 /** Defines an enumerable getter: the attribute is read when the element binds it. */
 function lazy(target: Record<string, unknown>, key: string, read: () => unknown): void {
@@ -218,7 +201,7 @@ export function A<P extends HrefOf = never>(props: AProps<P>): unknown {
   let hover: ReturnType<typeof setTimeout> | undefined;
   let stop: (() => void) | undefined;
   onCleanup(() => {
-    globalThis.clearTimeout(hover);
+    clearTimeout(hover);
     stop?.();
   });
 
@@ -235,8 +218,8 @@ export function A<P extends HrefOf = never>(props: AProps<P>): unknown {
   };
   const onMouseEnter = (event: MouseEvent): void => {
     callHandler(props["onMouseEnter"], event);
-    globalThis.clearTimeout(hover);
-    if (preloadMode() === "intent") hover = globalThis.setTimeout(preloadNow, HOVER_PRELOAD_MS);
+    clearTimeout(hover);
+    if (preloadMode() === "intent") hover = setTimeout(preloadNow, HOVER_PRELOAD_MS);
   };
   // The caller's own handler runs first, as the click handler's does: these names are the link's, so they are not
   // passed through to the anchor, and a handler that is not called here would be lost.
@@ -280,7 +263,7 @@ export function A<P extends HrefOf = never>(props: AProps<P>): unknown {
     if (key === "class" || key === "aria-current") lazy(attributes, key, computed[key]);
     else if (!OWN_PROPS.has(key)) lazy(attributes, key, () => props[key]);
   }
-  for (const key of ["href", "class", "aria-current"] as const) {
+  for (const key of Object.keys(computed) as Array<keyof typeof computed>) {
     if (!Object.hasOwn(attributes, key)) lazy(attributes, key, computed[key]);
   }
   lazy(
@@ -293,7 +276,7 @@ export function A<P extends HrefOf = never>(props: AProps<P>): unknown {
     onMouseEnter,
     onMouseLeave: (event: MouseEvent): void => {
       callHandler(props["onMouseLeave"], event);
-      globalThis.clearTimeout(hover);
+      clearTimeout(hover);
     },
     onFocus: onIntent("onFocus"),
     onTouchStart: onIntent("onTouchStart"),

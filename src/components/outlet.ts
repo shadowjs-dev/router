@@ -3,7 +3,7 @@ import type { ErrorBoundaryProps } from "@shadow-js/web";
 import { type RouterCore, type Slot, SlotContext, type SlotInfo } from "../internal/core";
 import { LoaderFailure } from "../internal/failure";
 import { callComponent, currentCore, withSlot } from "../internal/render";
-import type { RenderedMatch, RouteErrorProps, RouteSpec } from "../types";
+import type { RenderedMatch, RouteSpec } from "../types";
 
 /**
  * The children type a boundary takes. The content a route builds is a valid child at runtime; naming
@@ -40,31 +40,36 @@ export function Outlet(): Accessor<unknown> {
 function renderSlot(core: RouterCore, slot: Slot): unknown {
   if (slot.kind === "none") return null;
   if (slot.kind === "pending") {
-    const pending = slot.pending;
-    if (pending === undefined) return null;
-    const info: SlotInfo = { depth: slot.depth, routeId: undefined, kind: "pending" };
-    return withSlot(info, () => callComponent(pending));
+    return slot.pending === undefined
+      ? null
+      : withSlot({ depth: slot.depth, routeId: undefined, kind: "pending" }, () =>
+          callComponent(slot.pending as () => unknown),
+        );
   }
   const entry = slot.entry;
-  if (entry === undefined) return null;
-  const spec = core.specOf(entry.id);
-  if (spec === undefined) return null;
+  const spec = entry === undefined ? undefined : core.specOf(entry.id);
+  if (entry === undefined || spec === undefined) return null;
   const info: SlotInfo = { depth: slot.depth, routeId: entry.id, kind: entry.kind };
   const body = (): unknown => withSlot(info, () => routeBody(core, slot.depth, entry, spec));
-  const error = spec.error;
-  if (entry.kind === "route" && error !== undefined) {
-    const boundary = core.capabilities.boundary;
-    if (boundary === undefined) return body();
-    return boundary({
-      // The boundary's error, as the router is configured to show it (see RouterOptions.presentError).
-      fallback: (failure: unknown, reset: () => void): unknown =>
-        errorContent(core, error, core.presentError(failure), reset),
-      get children(): BoundaryChildren {
-        return body() as BoundaryChildren;
-      },
-    });
-  }
-  return body();
+  const error = entry.kind === "route" ? spec.error : undefined;
+  const boundary = error === undefined ? undefined : core.capabilities.boundary;
+  if (boundary === undefined || error === undefined) return body();
+  return boundary({
+    // The boundary's error, as the router is configured to show it (see RouterOptions.presentError).
+    fallback: (failure: unknown, reset: () => void): unknown => {
+      onCleanup(core.registerReset(reset));
+      return callComponent(error, {
+        error: core.presentError(failure),
+        reset,
+        retry: (): void => {
+          void core.router.invalidate().finally(reset);
+        },
+      });
+    },
+    get children(): BoundaryChildren {
+      return body() as BoundaryChildren;
+    },
+  });
 }
 
 /**
@@ -80,32 +85,10 @@ function routeBody(
   if (entry.kind === "notFound") {
     // The not-found UI is the leaf of its chain: its own metadata (`notFoundMetadata`) applies, as on the server.
     core.capabilities.metadata?.(core, depth);
-    const notFound = spec.notFound;
-    return notFound === undefined ? null : callComponent(notFound);
+    return spec.notFound === undefined ? null : callComponent(spec.notFound);
   }
   if (entry.loaderData instanceof LoaderFailure) throw entry.loaderData.error;
-  const head = spec.head;
-  if (head !== undefined) core.capabilities.head?.(core, depth, head);
+  if (spec.head !== undefined) core.capabilities.head?.(core, depth, spec.head);
   core.capabilities.metadata?.(core, depth);
-  const component = spec.component;
-  if (component !== undefined) return callComponent(component);
-  return Outlet();
-}
-
-/**
- * The error component of a route. It is registered for reset, so the next navigation rebuilds the
- * route, and the registration is dropped when the fallback goes away.
- */
-function errorContent(
-  core: RouterCore,
-  render: (props: RouteErrorProps) => unknown,
-  error: unknown,
-  reset: () => void,
-): unknown {
-  onCleanup(core.registerReset(reset));
-  // Revalidates the loaders on screen, as `invalidate()` does (a reload runs them all), then rebuilds the boundary.
-  const retry = (): void => {
-    void core.router.invalidate().finally(reset);
-  };
-  return callComponent(render, { error, reset, retry });
+  return spec.component === undefined ? Outlet() : callComponent(spec.component);
 }

@@ -116,9 +116,9 @@ function hasMetadataExports(spec: RouteSpec): boolean {
   );
 }
 
-/** The feature that a route option needs, and the factory that provides it. */
-const REQUIREMENTS: readonly {
-  readonly option:
+/** The feature that a route option needs. */
+const REQUIREMENTS: readonly (readonly [
+  (
     | "head"
     | "error"
     | "loader"
@@ -126,51 +126,33 @@ const REQUIREMENTS: readonly {
     | "metadata"
     | "validateSearch"
     | "notFound"
-    | "pending";
-  readonly feature: RouterFeatureId;
-  readonly factory: string;
-}[] = [
-  {
-    option: "head",
-    feature: "head",
-    factory: __DEV__ ? "headManagement() from @shadow-js/router/head" : "",
-  },
-  {
-    option: "validateSearch",
-    feature: "search",
-    factory: __DEV__ ? "searchValidation() from @shadow-js/router/search" : "",
-  },
-  {
-    option: "notFound",
-    feature: "not-found",
-    factory: __DEV__ ? "notFoundUi() from @shadow-js/router/not-found" : "",
-  },
-  {
-    option: "pending",
-    feature: "pending",
-    factory: __DEV__ ? "pendingUi() from @shadow-js/router/pending" : "",
-  },
-  {
-    option: "metadata",
-    feature: "metadata",
-    factory: __DEV__ ? "a metadata feature (Dusk: duskFeatures() includes it)" : "",
-  },
-  {
-    option: "error",
-    feature: "errors",
-    factory: __DEV__ ? "errorBoundaries() from @shadow-js/router/errors" : "",
-  },
-  {
-    option: "loader",
-    feature: "loaders",
-    factory: __DEV__ ? "loaderCache() from @shadow-js/router/loaders" : "",
-  },
-  {
-    option: "matchFilters",
-    feature: "filters",
-    factory: __DEV__ ? "matchFilters() from @shadow-js/router/filters" : "",
-  },
+    | "pending"
+  ),
+  RouterFeatureId,
+])[] = [
+  ["head", "head"],
+  ["validateSearch", "search"],
+  ["notFound", "not-found"],
+  ["pending", "pending"],
+  ["metadata", "metadata"],
+  ["error", "errors"],
+  ["loader", "loaders"],
+  ["matchFilters", "filters"],
 ];
+
+/** Dev-only factory hints for missing feature diagnostics. */
+const FEATURE_HINTS: Readonly<Partial<Record<RouterFeatureId, string>>> | undefined = __DEV__
+  ? {
+      head: "headManagement() from @shadow-js/router/head",
+      search: "searchValidation() from @shadow-js/router/search",
+      "not-found": "notFoundUi() from @shadow-js/router/not-found",
+      pending: "pendingUi() from @shadow-js/router/pending",
+      metadata: "a metadata feature (Dusk: duskFeatures() includes it)",
+      errors: "errorBoundaries() from @shadow-js/router/errors",
+      loaders: "loaderCache() from @shadow-js/router/loaders",
+      filters: "matchFilters() from @shadow-js/router/filters",
+    }
+  : undefined;
 
 /**
  * The reactive core behind a router made by {@link createRouter}.
@@ -254,34 +236,30 @@ function checkFeatures(features: readonly RouterFeature[], index: RouteIndex): v
     given.add(feature.id);
   }
   for (const spec of index.specs.values()) {
-    for (const requirement of REQUIREMENTS) {
-      if (given.has(requirement.feature)) continue;
-      const used =
-        requirement.option === "head"
-          ? spec.head !== undefined
-          : requirement.option === "error"
-            ? spec.error !== undefined
-            : requirement.option === "loader"
-              ? spec.loader !== undefined
-              : requirement.option === "metadata"
-                ? hasMetadataExports(spec)
-                : requirement.option === "validateSearch"
-                  ? spec.validateSearch !== undefined
-                  : requirement.option === "notFound"
-                    ? spec.notFound !== undefined
-                    : requirement.option === "pending"
-                      ? spec.pending !== undefined
-                      : spec.matchFilters !== undefined;
+    for (const [option, feature] of REQUIREMENTS) {
+      if (given.has(feature)) continue;
+      const used = option === "metadata" ? hasMetadataExports(spec) : spec[option] !== undefined;
       if (used) {
         throw new TypeError(
           __DEV__
-            ? `createRouter: route "${spec.id}" uses ${requirement.option}, which needs the "${requirement.feature}" feature; pass ${requirement.factory} in createRouter({ features })`
+            ? `createRouter: route "${spec.id}" uses ${option}, which needs the "${feature}" feature; pass ${FEATURE_HINTS?.[feature] ?? ""} in createRouter({ features })`
             : "SHADOW_FEATURE_MISSING",
         );
       }
     }
   }
 }
+
+/** Cached compiled matchers (full and public-restricted) for a frozen routes array. */
+interface CachedMatcher {
+  readonly base: string;
+  readonly caseSensitive: boolean;
+  readonly compileFilter: Capabilities["compileFilter"];
+  readonly matcher: RouteMatcher;
+  publicMatcher?: RouteMatcher;
+}
+
+const matcherCache = /* @__PURE__ */ new WeakMap<RouterOptions["routes"], CachedMatcher[]>();
 
 /**
  * Creates a router.
@@ -363,19 +341,40 @@ export function createRouter(options: RouterOptions): Router {
   checkFeatures(features, index);
 
   const routePath = options.routePath;
-  const routeMatcher = createMatcher(index.tree, {
-    basePath: base,
-    caseSensitive,
-    ...(capabilities.compileFilter === undefined
-      ? {}
-      : { compileFilter: capabilities.compileFilter }),
-  });
-  const matcher: RouteMatcher = restrictMatcher(
-    routePath === undefined
-      ? routeMatcher
-      : mapMatcher(routeMatcher, (path) => untrack(() => routePath(path))),
-    options.visibility ?? "all",
+  const visibility = options.visibility ?? "all";
+  const compileFilter = capabilities.compileFilter;
+  const frozenRoutes = Object.isFrozen(options.routes);
+  const cached = frozenRoutes ? matcherCache.get(options.routes) : undefined;
+  let entry = cached?.find(
+    (e) =>
+      e.base === base && e.caseSensitive === caseSensitive && e.compileFilter === compileFilter,
   );
+  if (entry === undefined) {
+    const compiled = createMatcher(index.tree, {
+      basePath: base,
+      caseSensitive,
+      ...(compileFilter === undefined ? {} : { compileFilter }),
+    });
+    entry = { base, caseSensitive, compileFilter, matcher: compiled };
+    if (frozenRoutes) {
+      const list = cached ?? [];
+      if (cached === undefined) matcherCache.set(options.routes, list);
+      if (list.length >= 4) list.shift();
+      list.push(entry);
+    }
+  }
+  let matcher: RouteMatcher;
+  if (routePath !== undefined) {
+    matcher = restrictMatcher(
+      mapMatcher(entry.matcher, (path) => untrack(() => routePath(path))),
+      visibility,
+    );
+  } else if (visibility === "all") {
+    matcher = entry.matcher;
+  } else {
+    entry.publicMatcher ??= restrictMatcher(entry.matcher, "public");
+    matcher = entry.publicMatcher;
+  }
   const loaderCache: LoaderCache = capabilities.loaders ?? UNCACHED_LOADERS;
 
   const navigator: Navigator = createNavigator({

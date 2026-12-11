@@ -412,14 +412,10 @@ const DEFAULT_MAX_REDIRECTS = 20;
 const DEFAULT_PENDING_MS = 1000;
 const DEFAULT_PENDING_MIN_MS = 500;
 
+const SCHEME_PREFIX = /^[^/?#:]+:/;
+
 function hasSchemePrefix(text: string): boolean {
-  const colon = text.indexOf(":");
-  if (colon <= 0) return false;
-  for (let index = 0; index < colon; index += 1) {
-    const ch = text.charAt(index);
-    if (ch === "/" || ch === "?" || ch === "#") return false;
-  }
-  return true;
+  return SCHEME_PREFIX.test(text);
 }
 
 function mergeContext(
@@ -433,6 +429,8 @@ function mergeContext(
   return merged;
 }
 
+const verifiedMatchers = /* @__PURE__ */ new WeakSet<RouteMatcher>();
+
 /**
  * Creates a navigator for a route tree.
  *
@@ -445,17 +443,23 @@ function mergeContext(
  * @since 1.0.0
  */
 export function createNavigator(options: NavigatorOptions): Navigator {
-  const conflicts = findConflicts(options.routes, {
-    caseSensitive: options.caseSensitive ?? false,
-  });
-  if (conflicts.length > 0) {
-    const details = conflicts
-      .map(
-        (conflict) =>
-          `${conflict.ids[0]} and ${conflict.ids[1]} (${conflict.kind}, ${conflict.pattern})`,
-      )
-      .join("; ");
-    throw new Error(__DEV__ ? `route conflicts: ${details}` : "SHADOW_ROUTE_CONFLICT");
+  if (options.matcher === undefined || !verifiedMatchers.has(options.matcher)) {
+    const conflicts = findConflicts(options.routes, {
+      caseSensitive: options.caseSensitive ?? false,
+    });
+    if (conflicts.length > 0) {
+      throw new Error(
+        __DEV__
+          ? `route conflicts: ${conflicts
+              .map(
+                (conflict) =>
+                  `${conflict.ids[0]} and ${conflict.ids[1]} (${conflict.kind}, ${conflict.pattern})`,
+              )
+              .join("; ")}`
+          : "SHADOW_ROUTE_CONFLICT",
+      );
+    }
+    if (options.matcher !== undefined) verifiedMatchers.add(options.matcher);
   }
 
   const matcher: RouteMatcher =

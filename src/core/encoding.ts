@@ -11,13 +11,9 @@ const UPPER_ASCII = /[A-Z]+/g;
 const HEX_PAIR = /^[0-9A-Fa-f]{2}$/;
 /** Characters `encodeURIComponent` leaves raw that a query component must escape. */
 const QUERY_EXTRA = /[!'()*]/g;
-/** Whole texts that need no escaping, so the common case returns the input unchanged. */
-const SEGMENT_ONLY = /^[0-9A-Za-z\-._~!$&'()*+,;=:@]*$/;
-const COMPONENT_ONLY = /^[0-9A-Za-z\-._~]*$/;
-/** Segment text that stays raw (RFC 3986 `pchar` without `%`). Everything else is escaped. */
-const SEGMENT_SAFE = /^[0-9A-Za-z\-._~!$&'()*+,;=:@]$/;
-/** Unreserved characters (RFC 3986 section 2.3): the only ASCII kept by query components. */
-const UNRESERVED = /^[0-9A-Za-z\-._~]$/;
+/** RFC 3986 `pchar` without `%` (path segments) and unreserved characters (query components). */
+const SEGMENT_SAFE = /^[0-9A-Za-z\-._~!$&'()*+,;=:@]*$/;
+const UNRESERVED = /^[0-9A-Za-z\-._~]*$/;
 
 /** The escape of one code unit that `encodeURIComponent` keeps raw but a query must not. */
 function escapeExtra(ch: string): string {
@@ -32,7 +28,13 @@ function escapeExtra(ch: string): string {
  * @returns The string with `A-Z` mapped to `a-z`.
  */
 export function asciiLowercase(text: string): string {
-  return text.replace(UPPER_ASCII, (run) => run.toLowerCase());
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      return text.replace(UPPER_ASCII, (run) => run.toLowerCase());
+    }
+  }
+  return text;
 }
 
 /** Replaces each lone surrogate by U+FFFD, so the text encodes as valid UTF-8. */
@@ -48,7 +50,7 @@ function wellFormed(text: string): string {
  * @returns Encoded text safe to place between `&` and `=`.
  */
 export function percentEncodeComponent(text: string): string {
-  if (COMPONENT_ONLY.test(text)) return text;
+  if (UNRESERVED.test(text)) return text;
   let out = "";
   for (const ch of wellFormed(text)) {
     out += UNRESERVED.test(ch) ? ch : encodeURIComponent(ch).replace(QUERY_EXTRA, escapeExtra);
@@ -64,7 +66,7 @@ export function percentEncodeComponent(text: string): string {
  * @returns Encoded text; contains no `/`, `?`, `#`, `%`-without-two-hex-digits, or raw controls.
  */
 export function percentEncodeText(text: string): string {
-  if (SEGMENT_ONLY.test(text)) return text;
+  if (SEGMENT_SAFE.test(text)) return text;
   let out = "";
   for (const ch of wellFormed(text)) {
     out += SEGMENT_SAFE.test(ch) ? ch : encodeURIComponent(ch);
@@ -86,6 +88,7 @@ function octetAt(text: string, index: number): number {
  * @returns The decoded text, or undefined when any escape is malformed.
  */
 export function percentDecodeStrict(text: string): string | undefined {
+  if (!text.includes("%")) return text;
   // The native decoder is strict: a malformed escape or bytes that are not one valid UTF-8 text throw a
   // URIError, and it keeps a byte order mark where `TextDecoder` would drop it (`/%EF%BB%BF` is not the root).
   try {

@@ -3,22 +3,15 @@
  */
 import { asciiLowercase } from "../core/encoding";
 
+const EXTERNAL_TARGET = /^(?:[/\\]{2}|[^/?#:]+:)/;
+
 /**
  * True for an absolute URL (any scheme) or a protocol-relative one. Those are never routed. Browsers
  * read a backslash like a slash here, so `\\host` is protocol-relative too. Call this on the raw
  * text: normalizing first would turn `//host` into the same-origin path `/host`.
  */
 export function isExternalTarget(text: string): boolean {
-  const first = text.charAt(0);
-  const second = text.charAt(1);
-  if ((first === "/" || first === "\\") && (second === "/" || second === "\\")) return true;
-  const colon = text.indexOf(":");
-  if (colon <= 0) return false;
-  for (let at = 0; at < colon; at += 1) {
-    const ch = text.charAt(at);
-    if (ch === "/" || ch === "?" || ch === "#") return false;
-  }
-  return true;
+  return EXTERNAL_TARGET.test(text);
 }
 
 /** The path without its query and hash. */
@@ -49,9 +42,12 @@ export function comparablePath(pathname: string, caseSensitive: boolean): string
 
 /** Joins the class names that are present, or returns undefined when none is. */
 export function joinClasses(...values: readonly unknown[]): string | undefined {
-  const parts: string[] = [];
+  let out = "";
   for (const value of values) {
-    if (typeof value === "string" && value.trim() !== "") parts.push(value.trim());
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed !== "") out = out === "" ? trimmed : `${out} ${trimmed}`;
+    }
   }
-  return parts.length === 0 ? undefined : parts.join(" ");
+  return out === "" ? undefined : out;
 }

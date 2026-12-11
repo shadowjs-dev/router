@@ -162,11 +162,11 @@ function parseSegment(raw: string, pattern: string, isLast: boolean): PatternSeg
     }
     const optional = raw.endsWith("?");
     const name = optional ? raw.slice(1, -1) : raw.slice(1);
-    if (name === "") {
-      return optional ? { kind: "splat", name: "*", optional: true } : { kind: "splat", name: "*" };
-    }
-    assertParamName(name, pattern);
-    return optional ? { kind: "splat", name, optional: true } : { kind: "splat", name };
+    if (name !== "") assertParamName(name, pattern);
+    const label = name === "" ? "*" : name;
+    return optional
+      ? { kind: "splat", name: label, optional: true }
+      : { kind: "splat", name: label };
   }
   return { kind: "static", text: raw, canonical: encodeSegment(raw) };
 }
@@ -312,18 +312,25 @@ export function expandOptionals(
  * @since 1.0.0
  */
 export function splitPathname(pathname: string): string[] | undefined {
-  const parts = pathname.split("/");
   let start = 0;
-  let end = parts.length;
-  if (parts[0] === "") start = 1;
-  if (end > start && parts[end - 1] === "") end -= 1;
-  const raw: string[] = [];
-  for (let index = start; index < end; index += 1) {
-    const segment = parts[index] ?? "";
-    if (segment === "") return undefined;
-    raw.push(segment);
+  let end = pathname.length;
+  if (end > 0 && pathname.charCodeAt(0) === 47) start = 1;
+  if (end > start && pathname.charCodeAt(end - 1) === 47) {
+    end -= 1;
+    if (pathname.charCodeAt(end - 1) === 47) return undefined;
   }
-  return raw;
+  if (start >= end) return [];
+  const raw: string[] = [];
+  for (;;) {
+    const slash = pathname.indexOf("/", start);
+    if (slash === -1 || slash >= end) {
+      raw.push(pathname.slice(start, end));
+      return raw;
+    }
+    if (slash === start) return undefined;
+    raw.push(pathname.slice(start, slash));
+    start = slash + 1;
+  }
 }
 
 /**

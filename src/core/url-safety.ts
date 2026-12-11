@@ -8,7 +8,12 @@ import { asciiLowercase } from "./encoding";
  * `java\tscript:` must be seen as `javascript:` here, not as a relative path.
  */
 
-const ALLOWED_SCHEMES: ReadonlySet<string> = new Set(["http", "https", "mailto", "tel"]);
+const ALLOWED_SCHEMES: ReadonlySet<string> = /* @__PURE__ */ new Set([
+  "http",
+  "https",
+  "mailto",
+  "tel",
+]);
 
 /** Code points removed before the scheme check: C0 and C1 controls, space-like, invisible. */
 function isIgnorableForScheme(code: number): boolean {
