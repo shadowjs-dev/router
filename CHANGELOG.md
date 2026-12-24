@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.4.0
+
+### Changed
+
+- Routers made from the same frozen routes array share the prepared routes, not only the compiled matcher, so a server does not prepare every route again for each request.
+- Loader cache keys cost less than half as much to build, with the same text as before (`[KEY-DEPTH-1]`), and matching a path allocates no functions.
+
+### Fixed
+
+- `useBlocker` and `useBeforeLeave`: a Back that nothing holds happens at once. The browser dropped it, and the next Back was not offered to the blockers (`[RTR-AUD-01]` to `[RTR-AUD-05]`).
+- After a guard redirects a Back, a Forward or the first load, the URL names the page on the screen, also when that page does not exist (`[RTR-AUD-06]`).
+- A navigation to an unknown page that a blocker holds resolves as `blocked`, not `notFound` (`[RTR-AUD-07]`).
+
 ## 1.3.0
 
 ### Changed

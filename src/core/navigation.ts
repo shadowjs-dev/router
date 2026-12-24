@@ -903,29 +903,23 @@ export function createNavigator(options: NavigatorOptions): Navigator {
             search: target.search,
             hash: target.hash,
           };
-          if (result.kind === "notFound") {
-            commit(
-              token,
-              request,
-              location,
-              replace,
-              result.matches,
-              new NotFoundSignal(result.routeId),
-              request.state,
-            );
-            finalOutcome = { kind: "notFound", routeId: result.routeId };
-            break;
-          }
+          const missing =
+            result.kind === "notFound" ? new NotFoundSignal(result.routeId) : undefined;
           const committed = commit(
             token,
             request,
             location,
             replace,
+            redirects > 0,
             result.matches,
-            undefined,
+            missing,
             request.state,
           );
-          finalOutcome = committed ? { kind: "success", location } : { kind: "blocked" };
+          finalOutcome = !committed
+            ? { kind: "blocked" }
+            : missing === undefined
+              ? { kind: "success", location }
+              : { kind: "notFound", routeId: missing.routeId };
           break;
         }
       } catch (error) {
@@ -956,17 +950,22 @@ export function createNavigator(options: NavigatorOptions): Navigator {
     request: { readonly writeHistory: boolean },
     location: RouteLocation,
     replace: boolean,
+    redirected: boolean,
     matches: readonly NavigationMatch[],
     error: unknown,
     state: unknown,
   ): boolean {
     if (token !== generation) return false;
-    if (request.writeHistory) {
+    // A replay writes nothing back, unless a guard sent it elsewhere: its entry then names the page that is shown.
+    if (request.writeHistory || redirected) {
       const href = `${location.pathname}${location.search}${location.hash}`;
       let written: boolean;
       selfWriting = true;
       try {
-        written = replace ? history.replace(href, state) : history.push(href, state);
+        written =
+          replace || !request.writeHistory
+            ? history.replace(href, state, !request.writeHistory)
+            : history.push(href, state);
       } finally {
         selfWriting = false;
       }

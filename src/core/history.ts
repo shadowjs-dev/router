@@ -82,8 +82,11 @@ export interface History {
    * @throws TypeError for a target that fails the navigation-target check.
    */
   push(to: string, state?: unknown): boolean;
-  /** Replaces the current entry. Same rules as {@link History.push}. */
-  replace(to: string, state?: unknown): boolean;
+  /**
+   * Replaces the current entry. Same rules as {@link History.push}. The router passes `settled` when a guard redirects a
+   * traversal: the blockers let that one through already and are not asked again.
+   */
+  replace(to: string, state?: unknown, settled?: boolean): boolean;
   /** Traverses by `delta` entries. Zero does nothing. */
   go(delta: number): void;
   back(): void;
@@ -273,30 +276,26 @@ export function resolveLocation(
       __DEV__ ? `unsafe navigation target: ${JSON.stringify(to)}` : "SHADOW_UNSAFE_TARGET",
     );
   }
-  const parts = splitTarget(text);
-  if (parts.path === "") {
-    return {
-      pathname: current.pathname,
-      search: parts.query === undefined ? current.search : normalizeQuery(parts.query),
-      hash: parts.hash,
-    };
-  }
-  const pathname = parts.path.startsWith("/")
-    ? normalizeDots(parts.path)
-    : normalizeDots(
-        `${current.pathname.slice(0, current.pathname.lastIndexOf("/") + 1)}${parts.path}`,
-      );
-  return { pathname, search: normalizeQuery(parts.query), hash: parts.hash };
+  const { path, query, hash } = splitTarget(text);
+  const { pathname, search } = current;
+  if (path === "")
+    return { pathname, search: query === undefined ? search : normalizeQuery(query), hash };
+  return {
+    pathname: normalizeDots(
+      path.startsWith("/") ? path : pathname.slice(0, pathname.lastIndexOf("/") + 1) + path,
+    ),
+    search: normalizeQuery(query),
+    hash,
+  };
 }
 
 /** Parses a path-like string (a hash route or an initial entry) without relative resolution. */
 function parseAbsolute(text: string): RawLocation {
-  const parts = splitTarget(text);
-  const path = parts.path === "" ? "/" : parts.path;
+  const { path, query, hash } = splitTarget(text);
   return {
     pathname: path.startsWith("/") ? path : `/${path}`,
-    search: normalizeQuery(parts.query),
-    hash: parts.hash,
+    search: normalizeQuery(query),
+    hash,
   };
 }
 
@@ -329,14 +328,18 @@ function createCore(platform: Platform, options: HistoryOptions): History {
   const listeners = new Set<(update: HistoryUpdate) => void>();
   const blockers: Blocker[] = [];
   let destroyed = false;
-  let flushScheduled = false;
   let queue: WriteOperation[] = [];
   let pending: Transition | undefined;
   let bypassIndex: number | undefined;
+  /** How far the platform is past the logical position while the blockers are asked about a POP. */
+  let ahead = 0;
+  /**
+   * Set while a revert was sent and its popstate has not arrived: a traversal sent now would be dropped together with it.
+   * Holds the POP that was let through meanwhile, or null.
+   */
+  let resume: Transition | null | undefined;
 
   const initialStamp = readStamp(platform.readRawState());
-  let index = 0;
-  let state: unknown;
   if (initialStamp === undefined) {
     platform.write({
       replace: true,
@@ -344,14 +347,10 @@ function createCore(platform: Platform, options: HistoryOptions): History {
       location: platform.readLocation(),
       raw: stampOf(0, undefined),
     });
-  } else {
-    index = initialStamp.index;
-    state = initialStamp.state;
   }
-  let current = entryAt(platform.readLocation(), state, index);
+  let current = entryAt(platform.readLocation(), initialStamp?.state, initialStamp?.index ?? 0);
 
   function flush(): void {
-    flushScheduled = false;
     const operations = queue;
     queue = [];
     for (const operation of operations) platform.write(operation);
@@ -365,10 +364,8 @@ function createCore(platform: Platform, options: HistoryOptions): History {
     } else {
       queue.push(operation);
     }
-    if (!flushScheduled) {
-      flushScheduled = true;
-      scheduleFlush(flush);
-    }
+    // The first write in the queue asks for the flush that empties it.
+    if (last === undefined) scheduleFlush(flush);
   }
 
   function notify(action: HistoryAction, location: HistoryLocation): void {
@@ -379,7 +376,7 @@ function createCore(platform: Platform, options: HistoryOptions): History {
         listener(update);
       } catch (error) {
         // Every listener runs; the first failure is rethrown afterward.
-        if (failure === undefined) failure = { error };
+        failure ??= { error };
       }
     }
     if (failure !== undefined) throw failure.error;
@@ -415,10 +412,21 @@ function createCore(platform: Platform, options: HistoryOptions): History {
 
   function perform(transition: Transition): void {
     if (transition.action === "POP") {
-      // The location was reverted when the POP was blocked, so `delta` is relative to the logical
+      if (ahead !== 0) {
+        // Let through while it was asked about: the platform is there already.
+        ahead = 0;
+        commitPop(transition.location);
+        return;
+      }
+      if (resume !== undefined) {
+        resume = transition;
+        return;
+      }
+      // The location was reverted when the POP was held, so `delta` is relative to the logical
       // position. The target index identifies the popstate that should be let through.
-      bypassIndex = current.index + (transition.delta ?? 0);
-      platform.go(transition.delta ?? 0);
+      const delta = transition.delta ?? 0;
+      bypassIndex = current.index + delta;
+      platform.go(delta);
       return;
     }
     commitWrite(transition.action, transition.location, transition.location.state);
@@ -434,8 +442,17 @@ function createCore(platform: Platform, options: HistoryOptions): History {
     return false;
   }
 
-  function commitPop(location: RawLocation, data: unknown, target: number): void {
-    current = entryAt(location, data, target);
+  /** Moves the platform back to the logical position after a POP that was not let through. */
+  function revert(): void {
+    if (ahead === 0) return;
+    const delta = ahead;
+    ahead = 0;
+    resume = null;
+    platform.go(-delta);
+  }
+
+  function commitPop(location: HistoryLocation): void {
+    current = location;
     notify("POP", current);
   }
 
@@ -444,6 +461,11 @@ function createCore(platform: Platform, options: HistoryOptions): History {
     flush();
     const location = platform.readLocation();
     const stamp = readStamp(platform.readRawState());
+    // Each of these waits for one popstate; whichever arrives first ends the wait.
+    const bypass = bypassIndex;
+    const resumed = resume;
+    bypassIndex = undefined;
+    resume = undefined;
     if (stamp === undefined) {
       // An entry this history did not write (a native `#fragment` click pushes one). Adopt it one past
       // the logical index, so it stays distinct from the entry before it and Back returns there.
@@ -455,41 +477,50 @@ function createCore(platform: Platform, options: HistoryOptions): History {
         location,
         raw: stampOf(adopted, undefined),
       });
-      commitPop(location, undefined, adopted);
+      commitPop(entryAt(location, undefined, adopted));
       return;
     }
-    if (bypassIndex !== undefined && stamp.index === bypassIndex) {
-      bypassIndex = undefined;
-      commitPop(location, stamp.state, stamp.index);
-      return;
-    }
-    if (stamp.index === current.index) return;
     const delta = stamp.index - current.index;
-    if (blockers.length === 0) {
-      commitPop(location, stamp.state, stamp.index);
+    if (delta === 0) {
+      if (resumed) perform(resumed);
       return;
     }
-    // Revert first: the browser already moved, and the logical location must stay put while a
-    // blocker decides. The revert's popstate lands on current.index and is ignored above.
-    platform.go(-delta);
-    offer(makeTransition("POP", entryAt(location, stamp.state, stamp.index), delta));
+    const entry = entryAt(location, stamp.state, stamp.index);
+    if (stamp.index === bypass || blockers.length === 0) {
+      commitPop(entry);
+      return;
+    }
+    // The browser already moved; the logical location stays put while a blocker decides. Only a POP that is held is
+    // reverted: a revert and the traversal that repeats it in the same task cancel each other in a browser. The revert's
+    // popstate lands on current.index and is ignored above.
+    ahead = delta;
+    try {
+      offer(makeTransition("POP", entry, delta));
+    } finally {
+      revert();
+    }
   }
 
-  function navigate(action: "PUSH" | "REPLACE", to: string, data: unknown): boolean {
+  function navigate(
+    action: "PUSH" | "REPLACE",
+    to: string,
+    data: unknown,
+    settled?: boolean,
+  ): boolean {
     if (destroyed) return false;
     const target = resolveLocation(current, to);
-    const sameHref =
-      target.pathname === current.pathname &&
-      target.search === current.search &&
-      target.hash === current.hash;
     let effective: "PUSH" | "REPLACE" = action;
-    if (sameHref) {
+    if (hrefOf(target) === hrefOf(current)) {
       if (Object.is(data, current.state)) return true;
       effective = "REPLACE";
     }
+    // A blocker that navigates instead of answering starts from the logical position.
+    revert();
     pending = undefined;
+    // The revert is still waited for; the POP it held back is not wanted anymore.
+    if (resume) resume = null;
     const transition = makeTransition(effective, entryAt(target, data, current.index), undefined);
-    if (blockers.length === 0) {
+    if (settled === true || blockers.length === 0) {
       perform(transition);
       return true;
     }
@@ -498,6 +529,7 @@ function createCore(platform: Platform, options: HistoryOptions): History {
 
   function goBy(delta: number): void {
     if (destroyed || delta === 0) return;
+    revert();
     flush();
     platform.go(delta);
   }
@@ -517,8 +549,8 @@ function createCore(platform: Platform, options: HistoryOptions): History {
     push(to: string, data?: unknown): boolean {
       return navigate("PUSH", to, data);
     },
-    replace(to: string, data?: unknown): boolean {
-      return navigate("REPLACE", to, data);
+    replace(to: string, data?: unknown, settled?: boolean): boolean {
+      return navigate("REPLACE", to, data, settled);
     },
     go: goBy,
     back(): void {
@@ -578,35 +610,32 @@ export function createMemoryHistory(options: MemoryHistoryOptions = {}): History
         : "SHADOW_INITIAL_INDEX",
     );
   }
-  const handlers = new Set<() => void>();
-  const fallback: RawLocation = { pathname: "/", search: "", hash: "" };
+  let handler: (() => void) | undefined;
 
   const platform: Platform = {
     readLocation(): RawLocation {
-      return entries[position]?.location ?? fallback;
+      return entries[position]?.location ?? parseAbsolute("");
     },
     readRawState(): unknown {
       return entries[position]?.raw;
     },
     write(operation: WriteOperation): void {
-      const entry = { location: operation.location, raw: operation.raw };
-      if (operation.replace) {
-        if (operation.index < entries.length) entries[operation.index] = entry;
-      } else {
-        entries.splice(operation.index, entries.length - operation.index, entry);
-      }
-      position = operation.index;
+      const { index, location, raw } = operation;
+      // A push drops what followed the entry before it.
+      if (!operation.replace) entries.splice(index, entries.length, { location, raw });
+      else if (index < entries.length) entries[index] = { location, raw };
+      position = index;
     },
     go(delta: number): void {
       const next = position + delta;
       if (next < 0 || next >= entries.length) return;
       position = next;
-      for (const handler of [...handlers]) handler();
+      handler?.();
     },
     attach(onPop: () => void): () => void {
-      handlers.add(onPop);
+      handler = onPop;
       return (): void => {
-        handlers.delete(onPop);
+        handler = undefined;
       };
     },
     size(): number {
@@ -649,12 +678,9 @@ function platformForBrowser(win: WindowLike, hashMode: boolean): Platform {
       win.history.go(delta);
     },
     attach(onPop: () => void): () => void {
-      const listener = (): void => {
-        onPop();
-      };
-      win.addEventListener("popstate", listener);
+      win.addEventListener("popstate", onPop);
       return (): void => {
-        win.removeEventListener("popstate", listener);
+        win.removeEventListener("popstate", onPop);
       };
     },
     size(): number {

@@ -433,11 +433,7 @@ function searchTrie(
   let node: TrieNode = root;
   let index = 0;
   let captures: Capture | undefined;
-  let stack: Task[] | undefined;
-  const push = (task: Task): void => {
-    if (stack === undefined) stack = [task];
-    else stack.push(task);
-  };
+  const stack: Task[] = [];
 
   for (;;) {
     if (index === segLen) {
@@ -458,7 +454,7 @@ function searchTrie(
       const splats = node.splats;
       const nextIndex = index + 1;
       for (let i = splats.length - 1; i >= 0; i -= 1) {
-        push({ kind: "emit", entry: splats[i] as Entry, captures, restFrom: index });
+        stack.push({ kind: "emit", entry: splats[i] as Entry, captures, restFrom: index });
       }
       const cap =
         param !== undefined || optional !== undefined
@@ -466,12 +462,12 @@ function searchTrie(
           : undefined;
       const first = child ?? param ?? optional;
       if (first !== undefined) {
-        const pushVisit = (target: TrieNode | undefined): void => {
-          if (target !== undefined && target !== first)
-            push({ kind: "visit", node: target, index: nextIndex, captures: cap });
-        };
-        pushVisit(optional);
-        pushVisit(param);
+        if (optional !== undefined && optional !== first) {
+          stack.push({ kind: "visit", node: optional, index: nextIndex, captures: cap });
+        }
+        if (param !== undefined && param !== first) {
+          stack.push({ kind: "visit", node: param, index: nextIndex, captures: cap });
+        }
         node = first;
         index = nextIndex;
         if (first !== child) captures = cap;
@@ -479,7 +475,6 @@ function searchTrie(
       }
     }
 
-    if (stack === undefined || stack.length === 0) return undefined;
     let nextTask = stack.pop();
     while (nextTask !== undefined && nextTask.kind === "emit") {
       if (accept(nextTask)) return nextTask;

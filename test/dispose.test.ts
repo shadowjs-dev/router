@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createMemoryHistory, createRouter, defineRoute } from "../src/index";
+import { loaderCache } from "../src/features/loaders";
+import { searchValidation } from "../src/features/search";
+import { createMemoryHistory, createRouter, defineRoute, type RouteDefinition } from "../src/index";
 
 /**
  * Wraps `listen` of a history so the test sees every listener that is still registered. The router
@@ -86,5 +88,77 @@ describe("router.dispose()", () => {
       expect(router.state.location()?.pathname).toBe(target);
       router.dispose();
     }
+  });
+
+  /** A frozen one-route tree whose component counts how often the router prepares the route. */
+  function countedRoutes(): { routes: readonly RouteDefinition[]; prepared: () => number } {
+    let reads = 0;
+    const component = Object.defineProperty(() => "page", "preload", {
+      get(): undefined {
+        reads += 1;
+        return undefined;
+      },
+    });
+    return {
+      routes: Object.freeze([
+        defineRoute("/item", {
+          component,
+          validateSearch: (raw) => ({ page: Number(raw["page"] ?? 1) }),
+          loaderDeps: (search) => search,
+          loader: ({ deps }) => deps,
+        }),
+      ]),
+      prepared: () => reads,
+    };
+  }
+
+  async function loadItem(routes: readonly RouteDefinition[], page: number): Promise<unknown> {
+    const router = createRouter({
+      routes,
+      features: [searchValidation(), loaderCache()],
+      history: createMemoryHistory({ initialEntries: [`/item?page=${page}`] }),
+    });
+    await router.ready();
+    const data = router.state.matches().at(-1)?.loaderData;
+    router.dispose();
+    return data;
+  }
+
+  it("[RTR-CACHE-2] routers over one frozen routes array prepare its routes once", async () => {
+    const { routes: frozen, prepared } = countedRoutes();
+    await loadItem(frozen, 1);
+    const once = prepared();
+    expect(once).toBeGreaterThan(0);
+    await loadItem(frozen, 2);
+    await loadItem(frozen, 3);
+    expect(prepared()).toBe(once);
+  });
+
+  it("[RTR-CACHE-3] a routes array that is not frozen is prepared again by every router", async () => {
+    const { routes: frozen, prepared } = countedRoutes();
+    const open = [...frozen];
+    await loadItem(open, 1);
+    const once = prepared();
+    await loadItem(open, 2);
+    expect(prepared()).toBe(once * 2);
+  });
+
+  it("[RTR-CACHE-4] routers that share prepared routes never see each other's search or data", async () => {
+    const { routes: frozen } = countedRoutes();
+    const pages = Array.from({ length: 20 }, (_, at) => at + 1);
+    const loaded = await Promise.all(pages.map((page) => loadItem(frozen, page)));
+    expect(loaded).toEqual(pages.map((page) => ({ page })));
+  });
+
+  it("[RTR-CACHE-5] a cached tree does not let a later router skip the missing-feature check", async () => {
+    const { routes: frozen } = countedRoutes();
+    await loadItem(frozen, 1);
+    expect(() => createRouter({ routes: frozen, features: [loaderCache()] })).toThrow(
+      /validateSearch.*"search" feature/,
+    );
+    expect(() => createRouter({ routes: frozen, features: [searchValidation()] })).toThrow(
+      /"loaders" feature/,
+    );
+    await expect(loadItem(frozen, 4)).resolves.toEqual({ page: 4 });
   });
 });

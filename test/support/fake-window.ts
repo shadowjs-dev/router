@@ -37,6 +37,11 @@ export class FakeWindow implements WindowLike {
   readonly #queue: number[] = [];
   readonly #popstate = new Set<Listener>();
   readonly #beforeunload = new Set<Listener>();
+  /**
+   * Chromium drops a traversal and the one that undoes it when both are asked for in one task: no popstate fires. With
+   * this set, two opposite traversals that wait in the queue together cancel each other.
+   */
+  dropsOpposites = false;
   /** Every traversal that actually moved the position, in order. */
   readonly traversals: number[] = [];
 
@@ -128,7 +133,8 @@ export class FakeWindow implements WindowLike {
 
   /** Queues a traversal, as `history.go` does. */
   queueGo(delta: number): void {
-    this.#queue.push(delta);
+    if (this.dropsOpposites && this.#queue[this.#queue.length - 1] === -delta) this.#queue.pop();
+    else this.#queue.push(delta);
   }
 
   #traverse(delta: number): void {

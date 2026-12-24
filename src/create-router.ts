@@ -46,6 +46,7 @@ import {
   type FeatureHost,
   type PendingUi,
   refuseSearch,
+  type SearchRunner,
   UNCACHED_LOADERS,
 } from "./internal/capabilities";
 import type { NavigationTarget, RouterCore, Slot } from "./internal/core";
@@ -53,13 +54,7 @@ import { sameData } from "./internal/equal";
 import { LoaderFailure } from "./internal/failure";
 import { isExternalTarget } from "./internal/links";
 import { toRendered } from "./internal/rendered";
-import {
-  buildRouteIndex,
-  depsFor,
-  type RouteIndex,
-  type ValidatedStore,
-  validateFor,
-} from "./internal/route-tree";
+import { buildRouteIndex, depsFor, type RouteIndex, validateFor } from "./internal/route-tree";
 import type {
   HydrationData,
   NavigateToOptions,
@@ -250,11 +245,17 @@ function checkFeatures(features: readonly RouterFeature[], index: RouteIndex): v
   }
 }
 
-/** Cached compiled matchers (full and public-restricted) for a frozen routes array. */
+/**
+ * The prepared routes and compiled matchers (full and public-restricted) of a frozen routes array. A server creates a
+ * router for every request, so this work is done once. Nothing of a navigation is kept here except validated searches,
+ * which are held by the query object of that navigation.
+ */
 interface CachedMatcher {
   readonly base: string;
   readonly caseSensitive: boolean;
   readonly compileFilter: Capabilities["compileFilter"];
+  readonly runSearch: SearchRunner;
+  readonly index: RouteIndex;
   readonly matcher: RouteMatcher;
   publicMatcher?: RouteMatcher;
 }
@@ -306,8 +307,6 @@ export function createRouter(options: RouterOptions): Router {
       ? createMemoryHistory({ initialEntries: ["/"] })
       : createBrowserHistory(win));
 
-  const validated: ValidatedStore = new WeakMap();
-
   let committedIndex = history.location.index;
   let lastAction: HistoryAction = "REPLACE";
   let intended: NavigationTarget | undefined;
@@ -337,30 +336,32 @@ export function createRouter(options: RouterOptions): Router {
   // Routes are built after the features are installed: a route's search validator is run by the feature that
   // provides it, so the index needs the runner the features chose (the core's refusal when none is given).
   const runSearch = capabilities.validateSearch ?? refuseSearch;
-  const index = buildRouteIndex(options.routes, validated, runSearch);
-  checkFeatures(features, index);
 
   const routePath = options.routePath;
   const visibility = options.visibility ?? "all";
   const compileFilter = capabilities.compileFilter;
-  const frozenRoutes = Object.isFrozen(options.routes);
-  const cached = frozenRoutes ? matcherCache.get(options.routes) : undefined;
-  let entry = cached?.find(
+  // Only a frozen array is safe to remember: any other can change before the next router is made from it.
+  const routes = options.routes;
+  const variants = matcherCache.get(routes) ?? [];
+  let entry = variants.find(
     (e) =>
-      e.base === base && e.caseSensitive === caseSensitive && e.compileFilter === compileFilter,
+      e.base === base &&
+      e.caseSensitive === caseSensitive &&
+      e.compileFilter === compileFilter &&
+      e.runSearch === runSearch,
   );
+  const index = entry?.index ?? buildRouteIndex(routes, new WeakMap(), runSearch);
+  checkFeatures(features, index);
   if (entry === undefined) {
     const compiled = createMatcher(index.tree, {
       basePath: base,
       caseSensitive,
       ...(compileFilter === undefined ? {} : { compileFilter }),
     });
-    entry = { base, caseSensitive, compileFilter, matcher: compiled };
-    if (frozenRoutes) {
-      const list = cached ?? [];
-      if (cached === undefined) matcherCache.set(options.routes, list);
-      if (list.length >= 4) list.shift();
-      list.push(entry);
+    entry = { base, caseSensitive, compileFilter, runSearch, index, matcher: compiled };
+    if (Object.isFrozen(routes)) {
+      if (variants.push(entry) > 4) variants.shift();
+      matcherCache.set(routes, variants);
     }
   }
   let matcher: RouteMatcher;
@@ -575,7 +576,7 @@ export function createRouter(options: RouterOptions): Router {
                 loaded: snapshot.matches,
                 matcher,
                 specs: index.specs,
-                routes: options.routes,
+                routes,
                 render: toRendered,
               });
         }
